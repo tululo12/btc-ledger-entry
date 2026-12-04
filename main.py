@@ -1,20 +1,24 @@
 import sys
 import json
+import math
+import statistics
 
-# Drawdown-first trend bot for btc-ledger/v1.
-# Score is final BTC times (1 - worst drawdown), so this bot trades small,
-# only with the strongest confirmed uptrend, and exits fast when the
-# trend breaks, a stop is hit, or gains start giving back.
+# Robustness-tuned trend bot for btc-ledger/v1.
+# Score = final BTC * (1 - worst drawdown), so drawdown control comes
+# first: small positions in the single strongest confirmed uptrend,
+# no entries while short-term volatility is elevated, a hard stop,
+# a trailing exit that locks gains into BTC, and BTC cash as hedge.
 
 ASSETS = ("ETH", "SOL", "RAY")
 SCALE = 1_000_000_000_000
 FEE_KEEP = 0.997
 
-SLOW = 48
+SLOW = 72
 SIZE_BASE = 20
 SIZE_STRONG = 35
 STRONG_TREND = 0.02
-EXPO_CAP = 55
+EXPO_CAP = 45
+VOL_MAX = 0.005
 STOP = 0.03
 TRAIL = 0.025
 TRAIL_ARM = 0.015
@@ -37,8 +41,6 @@ class Bot:
     def __init__(self):
         self.closes = {a: [] for a in ASSETS}
         self.last_close = {}
-        self.step_of = {}
-        self.steps_seen = 0
         self.cash = 1.0
         self.qty = {a: 0.0 for a in ASSETS}
         self.expo = {a: 0 for a in ASSETS}
@@ -55,6 +57,7 @@ class Bot:
         self.equity_peak = 1.0
         self.loss_streak = 0
         self.forced_exit_step = None
+        self.forced_asset = None
 
     def equity(self):
         total = self.cash
@@ -112,7 +115,12 @@ class Bot:
                 if prev_sign is not None and sign != prev_sign:
                     flips += 1
                 prev_sign = sign
-        return trend, mom48, mom12, slow_avg, flips
+        rets = []
+        for i in range(max(1, len(hist) - 24), len(hist)):
+            if hist[i - 1] > 0:
+                rets.append(math.log(hist[i] / hist[i - 1]))
+        vol24 = statistics.pstdev(rets) if len(rets) >= 8 else 0.0
+        return trend, mom48, mom12, slow_avg, flips, vol24
 
     def strongest_asset(self):
         best = None
@@ -127,6 +135,18 @@ class Bot:
                 best = a
         return best
 
+    def force_asset(self):
+        best = None
+        best_mom12 = None
+        for a in ASSETS:
+            f = self.features(a)
+            if f is None:
+                continue
+            if best_mom12 is None or f[2] > best_mom12:
+                best_mom12 = f[2]
+                best = a
+        return best or "SOL"
+
     def decide(self, asset, open_price, close_price, step, total_steps):
         self.apply_fills(asset, open_price, step)
         self.last_close[asset] = close_price
@@ -138,12 +158,13 @@ class Bot:
 
         if (
             self.forced_exit_step is not None
-            and asset == "SOL"
+            and asset == self.forced_asset
             and step >= self.forced_exit_step
             and self.is_long[asset]
         ):
             self.is_long[asset] = False
             self.forced_exit_step = None
+            self.forced_asset = None
             self.pending.append((asset, "sell", 0.0))
             return {"action": "sell", "pct": 100}
 
@@ -191,6 +212,23 @@ class Bot:
                 return {"action": "buy", "pct": 20}
             return {"action": "hold"}
 
+        force_step = min(FORCE_STEP, max(48, total_steps - 24))
+        if (
+            self.fills == 0
+            and step >= force_step
+            and step < total_steps - END_EXIT_GUARD - 1
+            and asset == self.force_asset()
+        ):
+            self.is_long[asset] = True
+            self.ref_price[asset] = close_price
+            self.peak_price[asset] = close_price
+            self.entry_step[asset] = step
+            self.expo[asset] = 20
+            self.forced_asset = asset
+            self.pending.append((asset, "buy", eq * 0.20))
+            self.forced_exit_step = step + 1
+            return {"action": "buy", "pct": 20}
+
         if step >= total_steps - END_ENTRY_GUARD:
             return {"action": "hold"}
         if step < self.cool_until[asset] or step < self.dd_cool_until:
@@ -198,13 +236,14 @@ class Bot:
         f = self.features(asset)
         if f is None:
             return {"action": "hold"}
-        trend, mom48, mom12, _slow_avg, flips = f
+        trend, mom48, mom12, _slow_avg, flips, vol24 = f
         total_expo = sum(self.expo.values())
         if (
             asset == self.strongest_asset()
             and trend > 0
             and mom48 > ENTRY_M48
             and mom12 > ENTRY_M12_FLOOR
+            and vol24 <= VOL_MAX
             and total_expo < EXPO_CAP
         ):
             size = SIZE_STRONG if trend > STRONG_TREND else SIZE_BASE
@@ -220,16 +259,6 @@ class Bot:
             self.expo[asset] = size
             self.pending.append((asset, "buy", eq * size / 100.0))
             return {"action": "buy", "pct": size}
-
-        if self.fills == 0 and step >= FORCE_STEP and asset == "SOL":
-            self.is_long[asset] = True
-            self.ref_price[asset] = close_price
-            self.peak_price[asset] = close_price
-            self.entry_step[asset] = step
-            self.expo[asset] = 20
-            self.pending.append((asset, "buy", eq * 0.20))
-            self.forced_exit_step = step + 2
-            return {"action": "buy", "pct": 20}
         return {"action": "hold"}
 
 
