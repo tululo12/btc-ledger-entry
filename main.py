@@ -1,43 +1,100 @@
-import sys
+#!/usr/bin/env python3
+"""BTC Ledger Keeper v3 — slow-trend, drawdown-first trader.
+
+Trades ETH, SOL and RAY against BTC on 15-minute candles. The score is
+final BTC multiplied by one minus the worst equity drawdown, so the bot
+protects the equity curve first and chases upside second: it only buys
+the single strongest asset after a slow 132-step trend confirms, sizes
+small, exits fast on stop / trailing / trend-band / drawdown rules, and
+pyramids once only when momentum is strong but not stretched.
+
+Protocol: one JSON candle line in, exactly one JSON decision line out.
+"""
+
 import json
 import math
 import statistics
-
-# Robustness-tuned trend bot for btc-ledger/v1.
-# Score = final BTC * (1 - worst drawdown), so drawdown control comes
-# first: small positions in the single strongest confirmed uptrend,
-# no entries while short-term volatility is elevated, a hard stop,
-# a trailing exit that locks gains into BTC, and BTC cash as hedge.
+import sys
 
 ASSETS = ("ETH", "SOL", "RAY")
-SCALE = 1_000_000_000_000
+TOTAL_STEPS = 288
+PRICE_SCALE = 1_000_000_000_000.0
 FEE_KEEP = 0.997
 
-SLOW = 72
-SIZE_BASE = 20
-SIZE_STRONG = 35
-STRONG_TREND = 0.02
-EXPO_CAP = 45
-VOL_MAX = 0.005
-STOP = 0.03
-TRAIL = 0.025
-TRAIL_ARM = 0.015
-TREND_BAND = 0.01
-COOLDOWN = 12
-TIME_STOP = 160
-DD_EXIT = 0.025
-DD_COOLDOWN = 24
-ADD_PROFIT = 0.02
-ADD_MOM = 0.005
-ENTRY_M48 = 0.005
-ENTRY_M12_FLOOR = -0.003
-FORCE_STEP = 180
-END_ENTRY_GUARD = 16
-END_EXIT_GUARD = 8
-ADD_GUARD = 24
+# --- strategy parameters (v3 FINAL-B) ---
+TREND_WINDOW = 132          # slow SMA window for the trend filter
+EXPOSURE_CAP = 45           # max total exposure, percent of equity
+SIZE_BASE = 30              # default entry size, percent of equity
+SIZE_STRONG = 35            # entry size when the trend is strong
+STRONG_TREND = 0.02         # trend above this counts as strong
+CHOP_SIZE = 20              # reduced size in choppy / losing conditions
+CHOP_FLIPS = 4              # momentum sign flips that mark chop
+STOP_LOSS = 0.03            # hard stop, fraction below entry reference
+TRAIL_GIVEBACK = 0.025      # trailing exit give-back from peak price
+TRAIL_ARM = 0.015           # gain needed before the trail arms
+TREND_BAND = 0.01           # exit when close falls this far under the SMA
+TIME_STOP = 160             # max holding time in steps
+DD_EXIT = 0.02              # equity drawdown that forces an exit
+DD_COOLDOWN = 24            # entry pause after a drawdown exit
+COOLDOWN = 12               # entry pause after a hard exit
+PROFIT_COOLDOWN = 4         # entry pause after a soft exit
+ADD_PCT = 25                # one-time pyramid size
+ADD_MIN_GAIN = 0.02         # gain needed before pyramiding
+ADD_MIN_MOM12 = 0.005       # momentum needed before pyramiding
+ADD_MAX_MOM12 = 0.04        # block the pyramid when momentum is stretched
+ADD_MAX_VOL24 = 0.01        # block the pyramid when volatility is extreme
+ADD_END_GUARD = 24          # no pyramid this close to the end
+ENTRY_MIN_MOM48 = 0.005     # 48-step momentum needed to enter
+ENTRY_MIN_MOM12 = -0.003    # 12-step momentum floor to enter
+ENTRY_MAX_MOM12 = 0.02      # block entries chasing a 12-step spike
+ENTRY_MAX_VOL24 = 0.005     # block entries in high volatility
+MAX_POSITIONS = 3
+END_ENTRY_GUARD = 16        # no new entries this close to the end
+END_EXIT_GUARD = 12         # force exits this close to the end
+FORCE_STEP = 180            # eligibility trade deadline step
+FORCE_SIZE = 20
+FORCE_HOLD = 1
 
 
-class Bot:
+def compute_features(history):
+    """Trend/momentum/volatility snapshot for one asset, or None.
+
+    Features become ready once the slow window is full. ``history`` is
+    the list of closes seen so far, oldest first, current close last.
+    """
+    if len(history) < TREND_WINDOW:
+        return None
+    price = history[-1]
+    slow_avg = sum(history[-TREND_WINDOW:]) / TREND_WINDOW
+    trend = price / slow_avg - 1.0
+    mom48 = price / history[-49] - 1.0 if len(history) > 48 else 0.0
+    mom12 = price / history[-13] - 1.0 if len(history) > 12 else 0.0
+    flips = 0
+    if len(history) >= 60:
+        prev_sign = None
+        for i in range(len(history) - 48, len(history) - 12):
+            sign = 1 if history[i] > history[i - 12] else -1
+            if prev_sign is not None and sign != prev_sign:
+                flips += 1
+            prev_sign = sign
+    rets = []
+    for i in range(max(1, len(history) - 24), len(history)):
+        if history[i - 1] > 0:
+            rets.append(math.log(history[i] / history[i - 1]))
+    vol24 = statistics.pstdev(rets) if len(rets) >= 8 else 0.0
+    return {
+        "trend": trend,
+        "mom48": mom48,
+        "mom12": mom12,
+        "slow_avg": slow_avg,
+        "flips": flips,
+        "vol24": vol24,
+    }
+
+
+class LedgerBot:
+    """Stateful strategy: mirrors fills internally, decides per candle."""
+
     def __init__(self):
         self.closes = {a: [] for a in ASSETS}
         self.last_close = {}
@@ -49,7 +106,7 @@ class Bot:
         self.peak_price = {}
         self.entry_step = {}
         self.entry_equity = {}
-        self.added = {a: False for a in ASSETS}
+        self.add_count = {a: 0 for a in ASSETS}
         self.cool_until = {a: -1 for a in ASSETS}
         self.dd_cool_until = -1
         self.pending = []
@@ -57,7 +114,7 @@ class Bot:
         self.equity_peak = 1.0
         self.loss_streak = 0
         self.forced_exit_step = None
-        self.forced_asset = None
+        self.forced_asset = "SOL"
 
     def equity(self):
         total = self.cash
@@ -67,6 +124,7 @@ class Bot:
         return total
 
     def apply_fills(self, asset, open_price, step):
+        """Settle queued orders for ``asset`` at this candle's open."""
         still_open = []
         for pend_asset, action, spend in self.pending:
             if pend_asset != asset:
@@ -99,28 +157,7 @@ class Bot:
         self.pending = still_open
 
     def features(self, asset):
-        hist = self.closes[asset]
-        if len(hist) < SLOW:
-            return None
-        price = hist[-1]
-        slow_avg = sum(hist[-SLOW:]) / SLOW
-        trend = price / slow_avg - 1.0
-        mom48 = price / hist[-49] - 1.0 if len(hist) > 48 else 0.0
-        mom12 = price / hist[-13] - 1.0 if len(hist) > 12 else 0.0
-        flips = 0
-        if len(hist) >= 60:
-            prev_sign = None
-            for i in range(len(hist) - 48, len(hist) - 12):
-                sign = 1 if hist[i] > hist[i - 12] else -1
-                if prev_sign is not None and sign != prev_sign:
-                    flips += 1
-                prev_sign = sign
-        rets = []
-        for i in range(max(1, len(hist) - 24), len(hist)):
-            if hist[i - 1] > 0:
-                rets.append(math.log(hist[i] / hist[i - 1]))
-        vol24 = statistics.pstdev(rets) if len(rets) >= 8 else 0.0
-        return trend, mom48, mom12, slow_avg, flips, vol24
+        return compute_features(self.closes[asset])
 
     def strongest_asset(self):
         best = None
@@ -129,25 +166,108 @@ class Bot:
             f = self.features(a)
             if f is None:
                 continue
-            score = f[0] + f[1]
+            score = f["trend"] + f["mom48"]
             if best_score is None or score > best_score:
                 best_score = score
                 best = a
         return best
 
+    def breadth(self):
+        n = 0
+        for a in ASSETS:
+            f = self.features(a)
+            if f is not None and f["trend"] > 0 and f["mom48"] > 0:
+                n += 1
+        return n
+
     def force_asset(self):
+        """Calmest feature-ready asset (lowest 24-step volatility)."""
         best = None
-        best_mom12 = None
+        best_vol = None
         for a in ASSETS:
             f = self.features(a)
             if f is None:
                 continue
-            if best_mom12 is None or f[2] > best_mom12:
-                best_mom12 = f[2]
+            if best_vol is None or f["vol24"] < best_vol:
+                best_vol = f["vol24"]
                 best = a
         return best or "SOL"
 
-    def decide(self, asset, open_price, close_price, step, total_steps):
+    def _exit_position(self, asset, step, hard, drawdown):
+        self.is_long[asset] = False
+        self.add_count[asset] = 0
+        wait = COOLDOWN * 2 if self.loss_streak >= 2 else COOLDOWN
+        self.cool_until[asset] = step + (wait if hard else PROFIT_COOLDOWN)
+        if drawdown >= DD_EXIT:
+            self.dd_cool_until = step + DD_COOLDOWN
+        self.pending.append((asset, "sell", 0.0))
+        return ("sell", 100)
+
+    def _manage_long(self, asset, close_price, step, eq, drawdown):
+        """Exit / pyramid logic for an open position."""
+        if close_price > self.peak_price[asset]:
+            self.peak_price[asset] = close_price
+        gain = close_price / self.ref_price[asset] - 1.0
+        giveback = close_price / self.peak_price[asset] - 1.0
+        f = self.features(asset)
+        leave = False
+        hard = False
+        if gain <= -STOP_LOSS:
+            leave, hard = True, True
+        elif gain > TRAIL_ARM and giveback <= -TRAIL_GIVEBACK:
+            leave = True
+        elif f is not None and close_price < f["slow_avg"] * (1.0 - TREND_BAND):
+            leave = True
+        elif step - self.entry_step[asset] >= TIME_STOP:
+            leave = True
+        elif drawdown >= DD_EXIT:
+            leave, hard = True, True
+        elif step >= TOTAL_STEPS - END_EXIT_GUARD:
+            leave = True
+        if leave:
+            return self._exit_position(asset, step, hard, drawdown)
+        total_expo = sum(self.expo.values())
+        add_ok = True
+        if f is not None and f["mom12"] > ADD_MAX_MOM12:
+            add_ok = False
+        if f is not None and f["vol24"] > ADD_MAX_VOL24:
+            add_ok = False
+        if (
+            add_ok
+            and self.add_count[asset] < 1
+            and gain > ADD_MIN_GAIN
+            and f is not None
+            and f["mom12"] > ADD_MIN_MOM12
+            and total_expo + ADD_PCT <= EXPOSURE_CAP
+            and step < TOTAL_STEPS - ADD_END_GUARD
+        ):
+            self.add_count[asset] += 1
+            self.expo[asset] += ADD_PCT
+            self.pending.append((asset, "buy", eq * ADD_PCT / 100.0))
+            return ("buy", ADD_PCT)
+        return None
+
+    def _force_trade(self, asset, close_price, step, eq, force_step_eff):
+        """Eligibility trade: one small round trip if nothing filled yet."""
+        if self.fills != 0 or step < force_step_eff:
+            return None
+        if step >= TOTAL_STEPS - END_EXIT_GUARD - 1:
+            return None
+        if asset != self.force_asset():
+            return None
+        self.is_long[asset] = True
+        self.ref_price[asset] = close_price
+        self.peak_price[asset] = close_price
+        self.entry_step[asset] = step
+        self.expo[asset] = FORCE_SIZE
+        self.forced_asset = asset
+        self.pending.append((asset, "buy", eq * FORCE_SIZE / 100.0))
+        self.forced_exit_step = step + FORCE_HOLD
+        return ("buy", FORCE_SIZE)
+
+    def decide(self, asset, candle, step):
+        open_price = float(candle["open"]) / PRICE_SCALE
+        close_price = float(candle["close"]) / PRICE_SCALE
         self.apply_fills(asset, open_price, step)
         self.last_close[asset] = close_price
         self.closes[asset].append(close_price)
@@ -158,138 +278,96 @@ class Bot:
 
         if (
             self.forced_exit_step is not None
-            and asset == self.forced_asset
             and step >= self.forced_exit_step
             and self.is_long[asset]
+            and asset == self.forced_asset
         ):
             self.is_long[asset] = False
             self.forced_exit_step = None
-            self.forced_asset = None
             self.pending.append((asset, "sell", 0.0))
-            return {"action": "sell", "pct": 100}
+            return ("sell", 100)
 
         if self.is_long[asset]:
-            if close_price > self.peak_price[asset]:
-                self.peak_price[asset] = close_price
-            gain = close_price / self.ref_price[asset] - 1.0
-            giveback = close_price / self.peak_price[asset] - 1.0
-            f = self.features(asset)
-            leave = False
-            hard = False
-            if gain <= -STOP:
-                leave, hard = True, True
-            elif gain > TRAIL_ARM and giveback <= -TRAIL:
-                leave = True
-            elif f is not None and close_price < f[3] * (1.0 - TREND_BAND):
-                leave = True
-            elif step - self.entry_step[asset] >= TIME_STOP:
-                leave = True
-            elif drawdown >= DD_EXIT:
-                leave, hard = True, True
-            elif step >= total_steps - END_EXIT_GUARD:
-                leave = True
-            if leave:
-                self.is_long[asset] = False
-                self.added[asset] = False
-                wait = COOLDOWN * 2 if self.loss_streak >= 2 else COOLDOWN
-                self.cool_until[asset] = step + (wait if hard else 4)
-                if drawdown >= DD_EXIT:
-                    self.dd_cool_until = step + DD_COOLDOWN
-                self.pending.append((asset, "sell", 0.0))
-                return {"action": "sell", "pct": 100}
-            total_expo = sum(self.expo.values())
-            if (
-                not self.added[asset]
-                and gain > ADD_PROFIT
-                and f is not None
-                and f[2] > ADD_MOM
-                and total_expo + 20 <= EXPO_CAP
-                and step < total_steps - ADD_GUARD
-            ):
-                self.added[asset] = True
-                self.expo[asset] += 20
-                self.pending.append((asset, "buy", eq * 0.20))
-                return {"action": "buy", "pct": 20}
-            return {"action": "hold"}
+            return self._manage_long(asset, close_price, step, eq, drawdown)
 
-        force_step = min(FORCE_STEP, max(48, total_steps - 24))
-        if (
-            self.fills == 0
-            and step >= force_step
-            and step < total_steps - END_EXIT_GUARD - 1
-            and asset == self.force_asset()
-        ):
-            self.is_long[asset] = True
-            self.ref_price[asset] = close_price
-            self.peak_price[asset] = close_price
-            self.entry_step[asset] = step
-            self.expo[asset] = 20
-            self.forced_asset = asset
-            self.pending.append((asset, "buy", eq * 0.20))
-            self.forced_exit_step = step + 1
-            return {"action": "buy", "pct": 20}
+        early_force_step = min(FORCE_STEP, max(48, TOTAL_STEPS - 24))
+        forced = self._force_trade(asset, close_price, step, eq, early_force_step)
+        if forced is not None:
+            return forced
 
-        if step >= total_steps - END_ENTRY_GUARD:
-            return {"action": "hold"}
+        if step >= TOTAL_STEPS - END_ENTRY_GUARD:
+            return None
         if step < self.cool_until[asset] or step < self.dd_cool_until:
-            return {"action": "hold"}
+            return None
         f = self.features(asset)
         if f is None:
-            return {"action": "hold"}
-        trend, mom48, mom12, _slow_avg, flips, vol24 = f
+            return None
         total_expo = sum(self.expo.values())
-        if (
+        n_long = sum(1 for x in ASSETS if self.is_long[x])
+        signal = (
             asset == self.strongest_asset()
-            and trend > 0
-            and mom48 > ENTRY_M48
-            and mom12 > ENTRY_M12_FLOOR
-            and vol24 <= VOL_MAX
-            and total_expo < EXPO_CAP
-        ):
-            size = SIZE_STRONG if trend > STRONG_TREND else SIZE_BASE
-            if flips >= 4 or self.loss_streak >= 2:
-                size = 20
-            size = min(size, EXPO_CAP - total_expo)
+            and f["trend"] > 0.0
+            and f["mom48"] > ENTRY_MIN_MOM48
+            and f["mom12"] > ENTRY_MIN_MOM12
+            and total_expo < EXPOSURE_CAP
+            and n_long < MAX_POSITIONS
+            and self.breadth() >= 1
+        )
+        if f["vol24"] > ENTRY_MAX_VOL24:
+            signal = False
+        if f["mom12"] > ENTRY_MAX_MOM12:
+            signal = False
+        if signal:
+            size = SIZE_STRONG if f["trend"] > STRONG_TREND else SIZE_BASE
+            if f["flips"] >= CHOP_FLIPS or self.loss_streak >= 2:
+                size = CHOP_SIZE
+            size = min(size, EXPOSURE_CAP - total_expo)
             if size < 20:
-                return {"action": "hold"}
+                return None
             self.is_long[asset] = True
             self.ref_price[asset] = close_price
             self.peak_price[asset] = close_price
             self.entry_step[asset] = step
             self.expo[asset] = size
+            self.add_count[asset] = 0
             self.pending.append((asset, "buy", eq * size / 100.0))
-            return {"action": "buy", "pct": size}
-        return {"action": "hold"}
+            return ("buy", int(size))
+
+        late_force_step = min(FORCE_STEP, max(TREND_WINDOW, TOTAL_STEPS - 24))
+        return self._force_trade(asset, close_price, step, eq, late_force_step)
 
 
 def main():
-    bot = Bot()
+    bot = LedgerBot()
+    step = 0
+    seen_this_step = set()
     out = sys.stdout
-    step_by_time = {}
-    total_steps = 288
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            msg = json.loads(line)
-            asset = msg["asset"]
-            t = int(msg["t"])
-            open_price = int(msg["open"]) / SCALE
-            close_price = int(msg["close"]) / SCALE
+            candle = json.loads(line)
+            asset = candle["asset"]
         except Exception:
             out.write('{"action":"hold"}\n')
             out.flush()
             continue
-        if t not in step_by_time:
-            step_by_time[t] = len(step_by_time)
-        step = step_by_time[t]
-        if asset not in ASSETS:
+        if asset in seen_this_step:
+            step += 1
+            seen_this_step = set()
+        seen_this_step.add(asset)
+        decision = None
+        if asset in ASSETS:
+            try:
+                decision = bot.decide(asset, candle, step)
+            except Exception:
+                decision = None
+        if decision is None:
             out.write('{"action":"hold"}\n')
-            out.flush()
-            continue
-        decision = bot.decide(asset, open_price, close_price, step, total_steps)
-        out.write(json.dumps(decision) + "\n")
+        else:
+            action, pct = decision
+            out.write(json.dumps({"action": action, "pct": int(pct)}) + "\n")
         out.flush()
 
 

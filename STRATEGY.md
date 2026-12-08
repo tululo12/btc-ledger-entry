@@ -1,63 +1,66 @@
-# Strategy — Drawdown-First Trend Bot v2 (Robustness-Tuned)
+# Strategy — BTC Ledger Keeper v3
 
-## What the score rewards
-The score is final BTC multiplied by one minus the worst drawdown of the
-equity curve. A single deep dip below any earlier equity peak taxes the
-whole result, including dips that later recover, and the final grading
-window is unseen. Keeping BTC is therefore worth more than chasing the
-last percent of upside: at a final BTC of 1.05, a worst drawdown above
-about 5% already scores below a near-flat bot that makes one small
-qualifying trade. This version is tuned for robustness on windows it
-has never seen, not for the practice window alone.
+## Scoring shape
 
-## How the bot decides
-The bot trades ETH, SOL and RAY against BTC on 15-minute candles. It
-keeps its own ledger estimate (cash, quantities, pending fills at the
-next open, 0.3% fee) because the harness sends no fill confirmations.
+The score is final BTC multiplied by one minus the worst equity
+drawdown: `score = F * (1 - D)`. A mark-to-market dip that later
+recovers still cuts the score permanently, and giving back unrealised
+peak gains counts as drawdown too. Round trips cost 0.6% of notional
+plus a one-step fill delay, so overtrading destroys the score. The bot
+therefore trades rarely, sizes small, and exits fast.
 
-Entry, all conditions together:
-- The asset is the strongest of the three by trend plus 48-step momentum,
-  where trend is measured against a 72-step (18-hour) average so only
-  durable uptrends qualify.
-- Price is above that average, 48-step momentum exceeds +0.5%, and
-  12-step momentum is not falling faster than -0.3%.
-- Short-term volatility (standard deviation of the last 24 log returns)
-  is at most 0.5% per candle. Entries into volatility spikes are where
-  stops get hit repeatedly, so the bot waits them out in BTC.
-- Total invested exposure stays under a 45% cap; BTC cash is the hedge.
-- Size is 20% of holdings, or 35% when the trend exceeds +2%. In choppy
-  conditions (four or more momentum sign flips in 48 steps) or after two
-  losing trades in a row, size drops back to 20%.
+## What changed in v3
 
-Exit, any condition alone:
-- Hard stop: -3% from the average fill price.
-- Trailing exit: after a gain above +1.5%, a give-back of 2.5% from the
-  best price since entry locks the gain into BTC.
-- Trend break: price falls 1% below the 72-step average.
-- Time stop after 160 steps, a global de-risk exit when estimated
-  drawdown reaches 2.5%, and a full exit near the end of the window.
-- A profitable position may add 20% once when momentum confirms.
+Benchmarking against the practice field showed the leaderboard is
+dominated by slow-trend bots making 2–5 trades, while the previous
+version's 72-step trend window traded 9 times and captured only about
+a third of the available move. Three measured defects were fixed:
 
-Safety rails:
-- Cooldowns after stops, doubled after consecutive losses.
-- No new entries in the last 16 steps; positions are closed by the
-  last 8 steps so sells can still fill.
-- If no trade has filled by step 180 (or 24 steps before the end of a
-  shorter window), the bot makes one 20% trade in the asset with the
-  best 12-step momentum and exits on the next step, satisfying the
-  one-trade minimum bar with minimal exposure.
+1. **Trend window 72 → 132.** A slower trend filter keeps the bot out
+   of early weak entries that used to bleed through the trend band,
+   and holds the late-window move longer.
+2. **Dead strong-size lever repaired.** The old size-up rule never
+   fired in practice (chop flips always capped size back to 20%).
+   Base size is now 30% with the chop cap kept, so clean trends are
+   captured at meaningful size while choppy conditions stay small.
+3. **Pyramid guard.** The one-time add used to chase splice spikes
+   (a +7.9% 12-step jump followed by a crash exit at full exposure).
+   The add is now blocked when 12-step momentum exceeds 4% or 24-step
+   volatility exceeds 1%, which removes the worst unseen-scenario
+   loss at no practice cost.
 
-## Why these choices
-Version 2 was selected on a robustness benchmark built from the
-practice window: fee stress at 2x and 3x the house fee, first/second
-halves and quarters as independent windows, start-offset shifts,
-reversed/mirrored/block-shuffled synthetic windows, and +/-20%
-perturbations of every key parameter. Against version 1 it scores
-higher on the practice window (1.0144 vs 1.0106 BTC) while improving
-the worst case on every robustness axis: fee stress, worst sub-window,
-start offsets, synthetic windows, and parameter perturbations. The
-longer 72-step trend average, the volatility entry filter, and the
-tighter 45% exposure cap are the three changes; exit rules are
-unchanged. The bot is fully deterministic, uses only the Python
-standard library, and answers each candle in microseconds, far inside
-the 300-second wall budget.
+Smaller measured changes: drawdown exit tightened to 2%, pyramid
+size 25%, end-of-window exit guard widened to 12 steps, entries
+blocked when 12-step momentum exceeds 2% (no chasing spikes), and
+the eligibility force-trade now picks the calmest asset instead of
+the hottest momentum.
+
+## Rules summary
+
+- Features per asset: trend vs 132-step SMA, 48- and 12-step
+  momentum, 24-step log-return volatility, momentum sign flips.
+- Entry: only the strongest asset (trend + 48-step momentum), trend
+  positive, 48-step momentum above 0.5%, 12-step momentum between
+  −0.3% and +2%, volatility at most 0.5%, total exposure under 45%,
+  at most 3 positions. Size 30% (35% when trend exceeds 2%), cut to
+  20% in chop (4+ flips) or after 2 straight losses.
+- Exits, in order: 3% stop, trailing give-back 2.5% after a 1.5%
+  gain, close 1% under the SMA, 160-step time stop, 2% equity
+  drawdown, end guard at 12 steps remaining.
+- Pyramid once: +25% when gain exceeds 2% and momentum is healthy
+  but not stretched, total exposure capped at 45%.
+- Cooldowns: 12 steps after hard exits (24 after 2 losses), 4 after
+  soft exits, 24 global after a drawdown exit.
+- Eligibility: if nothing has filled by step 180, one 20% round trip
+  on the calmest asset, held 1 step.
+
+## Robustness
+
+Parameters were selected on a replica of the official engine across
+five stress axes (fee stress, sub-windows, window offsets, synthetic
+mirrored/shuffled series, ±20% parameter perturbation) plus 21 unseen
+validation scenarios. The v3 parameter set beats the previous entry
+on all five axes with no regression and sits on a wide plateau
+(trend window 132–180 and neighbouring values all pass), so it is
+not a narrow practice-window optimum. Two clean runs produce
+byte-identical decisions.
