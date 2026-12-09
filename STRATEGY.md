@@ -1,85 +1,71 @@
-# Strategy - BTC Ledger Keeper v6
+# Strategi V7-F1 — BTC Ledger Keeper v7
 
-## The scoring secret
+## Protokol
 
-The score is `F x (1 - D)`: final BTC times one minus the worst peak-to-
-trough drawdown of the equity curve. Drawdown is a permanent multiplicative
-tax - a dip that fully recovers still counts, and so does giving back an
-unrealised peak. Holding BTC scores exactly 1.0 but is ineligible (at least
-one filled trade is required). A round trip costs 0.6% in fees plus a
-one-step fill delay, so overtrading is ruinous and raw return chasing loses
-to controlled exposure. This bot is built around that arithmetic: small
-capped exposure, fast loss cutting, profit locking, and cash as the hedge.
+- Input: baris JSON per aset dari stdin dengan field `asset`, `open`, `close`
+  untuk ETH, SOL, RAY. Total 288 langkah per aset.
+- Output: tepat satu baris JSON per baris input ke stdout:
+  `{"action":"hold"}`, `{"action":"buy","pct":N}`, atau
+  `{"action":"sell","pct":100}`.
+- Urutan per baris: fill pending aset itu diterapkan di `open`, lalu `close`
+  ditambahkan ke riwayat, lalu keputusan dibuat.
+- Fill buy memakai faktor 0,997; fill sell memakai faktor 0,997. Harga
+  referensi posisi adalah rata-rata tertimbang harga fill buy.
 
-## Signal
+## Fitur (siap bila ≥ 162 close)
 
-- Features per asset from closes: trend = price / SMA(162) - 1 (a ~40-hour
-  trend), mom48 and mom12 (48- and 12-step momentum), vol24 (standard
-  deviation of the last 24 log returns), and flips (sign changes of the
-  48-step momentum over 80 closes, a chop gauge). Features need 162 closes.
-- The strongest asset maximises trend + 0.5 x mom48. Entry requires
-  trend > 0, mom48 > 0.4%, 0 < mom12 <= 2% (positive short-term momentum
-  without chasing an extended spike), and vol24 <= 0.5%.
-- A second position in a non-strongest asset requires a strong joint
-  regime: breadth 3 (all assets trend > 0 and mom48 > 0), average trend
-  > 3%, the asset's trend > 2%, and mom12 > 1%. Maximum two positions.
-  These four gates were measured to keep the profitable basket entries
-  while blocking the exposure blow-ups that joint entries cause on
-  regime-splice data.
+- `slow_avg`: rata-rata 162 close terakhir; `trend = price/slow_avg − 1`.
+- `mom48 = price/close[-49] − 1`; `mom12 = price/close[-13] − 1`.
+- `vol24`: simpangan baku populasi log-return 24 langkah terakhir.
+- `flips`: perubahan tanda arah 12-langkah selama 36 langkah terakhir.
+- `breadth`: jumlah aset siap-fitur dengan tren dan mom48 positif.
+- `avgtrend`: rata-rata tren aset siap-fitur.
+- Aset terkuat: argmax `trend + 0,5 × mom48` (seri dimenangkan urutan
+  ETH, SOL, RAY).
+- Batas eksposur efektif: 98% bila breadth ≥ 3 dan avgtrend > 0,02,
+  selain itu 45%.
 
-## Sizing and exposure
+## Entry
 
-- Base size 30% of equity, 35% when trend > 2%. Size drops to 20% when
-  flips >= 4 (chop) or after two consecutive losing exits.
-- Total exposure cap 45%, rising to 90% only when breadth is 3 and the
-  average trend exceeds 2% - the measured point where a second +25%
-  pyramid add becomes possible without worsening stress scenarios.
-- One pyramid add of +25% per position, allowed once the position is up
-  more than 1.6%, with mom12 between 0.5% and 4% and vol24 <= 1% (the
-  upper guards stop the add from chasing one-step splice spikes), only
-  while total + 25 fits the effective cap, and not in the last 24 steps.
+- Syarat umum: langkah < 272, cooldown aset dan cooldown drawdown lewat,
+  fitur siap, eksposur total di bawah batas efektif, posisi long < 2.
+- Aset terkuat: tren > 0, mom48 > 0,004, mom12 > 0. Aset kedua (bukan
+  terkuat, sudah ada ≥ 1 long, breadth ≥ 3): tren > 0,02, mom12 > 0,01,
+  dan avgtrend > 0,03 dengan 3 aset siap-fitur.
+- Blokir bila vol24 > 0,005 atau mom12 > 0,02.
+- Ukuran: 35% bila tren > 0,02, selain itu 30%; 20% bila flips ≥ 4 atau
+  loss streak ≥ 2. Ukuran dibatasi sisa kapasitas; di bawah 20% tidak entry.
+- Posisi paksa: bila belum ada fill hingga langkah 200, buy 20% pada aset
+  siap-fitur bervolatilitas terendah (fallback SOL), lalu sell pada langkah
+  berikutnya.
 
-## Exits (in evaluation order)
+## Add
 
-1. Stop: gain <= -3%.
-2. Trailing: once gain > 1.5%, exit if price gives back 1.8% from the
-   position peak; once gain > 5% the giveback tightens to 1.2% so large
-   winners are locked in earlier.
-3. Trend band: trend < -1%.
-4. Time stop: 160 steps held.
-5. Drawdown exit: equity drawdown >= 2% from its peak.
-6. End guard: exit 12 steps before the window ends (entries stop 16
-   steps before the end).
+Syarat umum: mom12 di (0,005; 0,04], vol24 ≤ 0,01, eksposur total + 25 ≤
+batas efektif, langkah < 264.
 
-Hard exits (stop, drawdown) cool the asset down for 12 steps (24 after two
-straight losses); soft exits cool down for 4. Any exit taken while equity
-drawdown is at least 2% also pauses all new entries for 24 steps.
+- Add pertama (+25%): gain > 0,016.
+- Add kedua (+25%): gain > 0,04, mom12 ≤ 0,01, peak gain > 0,05,
+  giveback ≤ −0,008, dan umur posisi ≥ 76 langkah. Add kedua hanya membeli
+  pullback kecil dari puncak yang sudah kuat, bukan mengejar lonjakan.
 
-## Eligibility insurance
+## Exit (urutan pertama yang cocok menang)
 
-If no trade has filled by step 200, the bot buys 20% of the lowest-
-volatility asset and sells it one step later - the cheapest way to clear
-the one-trade eligibility bar in a window where the trend signal never
-fires.
+1. Gain ≤ −0,03 → exit keras.
+2. Gain > 0,015 dan giveback ≤ −0,012 (gain > 0,05) atau −0,018 → exit lunak.
+3. Close < slow_avg × 0,99 → exit lunak.
+4. Umur posisi ≥ 160 langkah → exit lunak.
+5. Drawdown ekuitas ≥ 0,02 → exit keras.
+6. Langkah ≥ 276 → exit lunak.
 
-## Measured behaviour (practice window, official grader)
+Cooldown setelah exit: 24 langkah (keras + loss streak ≥ 2), 12 (keras),
+4 (lunak). Drawdown ≥ 0,02 juga memasang cooldown global 24 langkah.
+Loss streak diperbarui saat fill sell dengan membandingkan ekuitas terhadap
+ekuitas saat entry terisi.
 
-- Score 1.063309 BTC (1063309251067 pBTC), final BTC 1.075540, worst
-  drawdown 1.137%, 8 trades, 0 rejected decisions.
-- Decisions: ETH buy 20 @172, RAY buy 20 @228, ETH add 25 @232, RAY add 25
-  @240, RAY sell @252, SOL second buy 35 @255, SOL sell @272, ETH sell
-  @276. The chain is the point: skipping a weak-momentum first trade,
-  adding earlier, letting the strong-regime cap reach 90, and trailing
-  tighter after a 5% gain frees room for a larger, earlier second entry.
-- Robustness was selected, not just practice score: across fee stress,
-  sub-windows, window shifts, synthetic regimes, +-20% parameter
-  perturbations and unseen validation scenarios, this parameter set shows
-  no regression against its predecessor on any axis, zero guardrail
-  violations in 54 scenarios, and byte-identical decisions across runs.
+## Hasil terukur (practice)
 
-## Determinism and limits
-
-Pure standard-library Python, stdin/stdout only, no randomness, no clock,
-no files. Identical input produces identical output. The bot assumes the
-288-step window of the bounty; all end-of-window guards are expressed
-relative to that length.
+- Saldo akhir: **1,071952 BTC**; F **1,084901**; D **1,194%**; **9 trades**.
+- Keputusan practice: ETH buy20 @172, RAY buy20 @228, ETH add25 @232,
+  RAY add25 @240, RAY sell @252, ETH add25 kedua @254, SOL buy28 @255,
+  SOL sell @272, ETH sell @276.
