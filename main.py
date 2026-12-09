@@ -2,10 +2,8 @@ import sys
 import json
 import math
 
-TOTAL_STEPS = 288
+TOTAL = 288
 ASSETS = ["ETH", "SOL", "RAY"]
-FEE_KEEP = 0.997
-
 
 class AssetState:
     def __init__(self):
@@ -14,67 +12,71 @@ class AssetState:
         self.qty = 0.0
         self.expo = 0
         self.is_long = False
-        self.ref_price = 0.0
-        self.peak_price = 0.0
+        self.ref_close = 0.0
+        self.peak_close = 0.0
         self.entry_step = 0
         self.entry_equity = 1.0
         self.add_count = 0
-        self.cool_until = 0
+        self.cool_until = -1
+        self.is_second_flag = False
+        self.step = -1
 
-
-states = {name: AssetState() for name in ASSETS}
+states = {a: AssetState() for a in ASSETS}
 cash = 1.0
 fills = 0
 equity_peak = 1.0
 loss_streak = 0
 dd_cool_until = -1
-pending = {}
+pending = []  # list of (asset, action, spend)
 forced_exit_step = None
 forced_asset = None
 
-
 def equity():
     total = cash
-    for name in ASSETS:
-        st = states[name]
+    for a in ASSETS:
+        st = states[a]
         if st.last_close is not None:
             total += st.qty * st.last_close
     return total
 
+def total_expo():
+    return sum(states[a].expo for a in ASSETS)
 
-def apply_fill(asset, open_price, step):
+def n_long():
+    return sum(1 for a in ASSETS if states[a].is_long)
+
+def apply_fill(asset, open_price):
     global cash, fills, loss_streak
-    if asset not in pending:
-        return
-    kind, spend = pending.pop(asset)
     st = states[asset]
-    if kind == "buy":
-        bought = spend * FEE_KEEP / open_price
-        if st.qty > 0:
-            st.ref_price = (st.ref_price * st.qty + open_price * bought) / (st.qty + bought)
-        else:
-            st.ref_price = open_price
-            st.peak_price = open_price
-            st.entry_step = step
-            st.entry_equity = equity()
-        st.qty += bought
-        cash -= spend
-        fills += 1
-    else:
-        cash += st.qty * open_price * FEE_KEEP
-        st.qty = 0.0
-        st.expo = 0
-        fills += 1
-        if equity() < st.entry_equity:
-            loss_streak += 1
-        else:
-            loss_streak = 0
+    remaining = []
+    for (a, action, spend) in pending:
+        if a != asset:
+            remaining.append((a, action, spend))
+            continue
+        if action == "buy":
+            bought = spend * 0.997 / open_price
+            if st.qty == 0:
+                st.entry_equity = equity()
+                st.ref_close = open_price
+            else:
+                st.ref_close = (st.qty * st.ref_close + bought * open_price) / (st.qty + bought)
+            st.qty += bought
+            cash -= spend
+            fills += 1
+        elif action == "sell":
+            cash += st.qty * open_price * 0.997
+            st.qty = 0.0
+            st.expo = 0
+            fills += 1
+            if equity() < st.entry_equity:
+                loss_streak += 1
+            else:
+                loss_streak = 0
+    pending[:] = remaining
 
-
-def compute_features(asset):
-    closes = states[asset].closes
-    n = len(closes)
-    if n < 162:
+def features(st):
+    closes = st.closes
+    if len(closes) < 162:
         return None
     price = closes[-1]
     slow_avg = sum(closes[-162:]) / 162
@@ -82,113 +84,118 @@ def compute_features(asset):
     mom48 = price / closes[-49] - 1
     mom12 = price / closes[-13] - 1
     rets = []
-    for i in range(n - 24, n):
+    for i in range(max(1, len(closes) - 24), len(closes)):
         rets.append(math.log(closes[i] / closes[i - 1]))
-    mean_ret = sum(rets) / len(rets)
-    var_ret = sum((r - mean_ret) ** 2 for r in rets) / len(rets)
-    vol24 = math.sqrt(var_ret)
-    signs = []
-    for i in range(n - 48, n - 12):
-        signs.append(1 if closes[i] > closes[i - 12] else -1)
+    if len(rets) < 8:
+        vol24 = 0.0
+    else:
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        vol24 = math.sqrt(var)
     flips = 0
-    for i in range(1, len(signs)):
-        if signs[i] != signs[i - 1]:
-            flips += 1
+    if len(closes) >= 60:
+        signs = []
+        for i in range(len(closes) - 48, len(closes) - 12):
+            signs.append(1 if closes[i] > closes[i - 12] else -1)
+        for j in range(1, len(signs)):
+            if signs[j] != signs[j - 1]:
+                flips += 1
+    if len(closes) >= 192:
+        slow2_trend = price / (sum(closes[-192:]) / 192) - 1
+    else:
+        slow2_trend = None
     return {
-        "price": price,
-        "slow_avg": slow_avg,
-        "trend": trend,
-        "mom48": mom48,
-        "mom12": mom12,
-        "vol24": vol24,
-        "flips": flips,
+        "price": price, "slow_avg": slow_avg, "trend": trend,
+        "mom48": mom48, "mom12": mom12, "vol24": vol24,
+        "flips": flips, "slow2_trend": slow2_trend,
     }
 
-
-def market_context(feats):
-    ready = [name for name in ASSETS if feats[name] is not None]
-    breadth = 0
-    for name in ready:
-        if feats[name]["trend"] > 0 and feats[name]["mom48"] > 0:
-            breadth += 1
+def market_context():
+    ready = {}
+    for a in ASSETS:
+        f = features(states[a])
+        if f is not None:
+            ready[a] = f
+    breadth = sum(1 for f in ready.values() if f["trend"] > 0 and f["mom48"] > 0)
     if ready:
-        avgtrend = sum(feats[name]["trend"] for name in ready) / len(ready)
+        avgtrend_ready = sum(f["trend"] for f in ready.values()) / len(ready)
     else:
-        avgtrend = 0.0
+        avgtrend_ready = None
     strongest = None
-    best_score = None
-    for name in ASSETS:
-        if feats[name] is None:
-            continue
-        score = feats[name]["trend"] + 0.5 * feats[name]["mom48"]
-        if best_score is None or score > best_score:
-            best_score = score
-            strongest = name
-    if breadth >= 3 and avgtrend > 0.02:
-        eff_cap = 98
+    best = None
+    for a in ASSETS:
+        if a in ready:
+            score = ready[a]["trend"] + 0.5 * ready[a]["mom48"]
+            if best is None or score > best:
+                best = score
+                strongest = a
+    if breadth >= 3 and avgtrend_ready is not None and avgtrend_ready > 0.02:
+        eff_cap = 99
     else:
         eff_cap = 45
-    force_asset = "SOL"
+    return ready, breadth, avgtrend_ready, strongest, eff_cap
+
+def force_asset_choice(ready):
+    chosen = None
     best_vol = None
-    for name in ASSETS:
-        if feats[name] is None:
-            continue
-        if best_vol is None or feats[name]["vol24"] < best_vol:
-            best_vol = feats[name]["vol24"]
-            force_asset = name
-    return ready, breadth, avgtrend, strongest, eff_cap, force_asset
+    for a in ASSETS:
+        if a in ready:
+            v = ready[a]["vol24"]
+            if best_vol is None or v < best_vol:
+                best_vol = v
+                chosen = a
+    if chosen is None:
+        return "SOL"
+    return chosen
 
-
-def decide(asset, open_price, close_price):
+def decide(asset, close):
     global equity_peak, dd_cool_until, forced_exit_step, forced_asset
     st = states[asset]
-    step = len(st.closes)
-    apply_fill(asset, open_price, step)
-    st.last_close = close_price
-    st.closes.append(close_price)
+    step = st.step
     eq = equity()
     if eq > equity_peak:
         equity_peak = eq
     drawdown = 1 - eq / equity_peak
 
-    if (
-        forced_exit_step is not None
-        and step >= forced_exit_step
-        and st.is_long
-        and asset == forced_asset
-    ):
+    if forced_exit_step is not None and step >= forced_exit_step and st.is_long and asset == forced_asset:
         st.is_long = False
         forced_exit_step = None
-        pending[asset] = ("sell", None)
+        pending.append((asset, "sell", 0))
         return {"action": "sell", "pct": 100}
 
-    feats = {name: compute_features(name) for name in ASSETS}
-    ready, breadth, avgtrend, strongest, eff_cap, force_asset = market_context(feats)
-    total_expo = sum(states[name].expo for name in ASSETS)
-    n_long = sum(1 for name in ASSETS if states[name].is_long)
-    feat = feats[asset]
+    ready, breadth, avgtrend_ready, strongest, eff_cap = market_context()
+    f = ready.get(asset)
 
     if st.is_long:
-        if close_price > st.peak_price:
-            st.peak_price = close_price
-        gain = close_price / st.ref_price - 1
-        giveback = close_price / st.peak_price - 1
-        peak_gain = st.peak_price / st.ref_price - 1
+        if close > st.peak_close:
+            st.peak_close = close
+        gain = close / st.ref_close - 1
+        giveback = close / st.peak_close - 1
+        peak_gain = st.peak_close / st.ref_close - 1
+        if st.is_second_flag:
+            trail_eff = 0.025
+        elif gain > 0.05:
+            trail_eff = 0.012
+        else:
+            trail_eff = 0.018
         exit_kind = None
         if gain <= -0.03:
             exit_kind = "hard"
-        elif gain > 0.015 and giveback <= -(0.012 if gain > 0.05 else 0.018):
+        elif gain > 0.015 and giveback <= -trail_eff:
             exit_kind = "soft"
-        elif feat is not None and close_price < feat["slow_avg"] * (1 - 0.01):
+        elif f is not None and close < f["slow_avg"] * (1 - 0.01):
             exit_kind = "soft"
-        elif step - st.entry_step >= 160:
+        elif f is not None and f["slow2_trend"] is not None and f["slow2_trend"] < -0.005:
+            exit_kind = "hard"
+        elif step - st.entry_step >= 60 and gain < 0.01:
             exit_kind = "soft"
         elif drawdown >= 0.02:
             exit_kind = "hard"
-        elif step >= TOTAL_STEPS - 12:
+        elif step >= TOTAL - 12:
             exit_kind = "soft"
         if exit_kind is not None:
             st.is_long = False
+            st.is_second_flag = False
             st.add_count = 0
             if exit_kind == "hard" and loss_streak >= 2:
                 st.cool_until = step + 24
@@ -198,104 +205,107 @@ def decide(asset, open_price, close_price):
                 st.cool_until = step + 4
             if drawdown >= 0.02:
                 dd_cool_until = step + 24
-            pending[asset] = ("sell", None)
+            pending.append((asset, "sell", 0))
             return {"action": "sell", "pct": 100}
-        if feat is not None:
-            general_ok = (
-                feat["mom12"] > 0.005
-                and feat["mom12"] <= 0.04
-                and feat["vol24"] <= 0.01
-                and total_expo + 25 <= eff_cap
-                and step < TOTAL_STEPS - 24
+        # add evaluation
+        if f is not None:
+            add_profit = 0.016 if st.add_count == 0 else 0.04
+            ok = (
+                st.add_count < 2
+                and gain > add_profit
+                and f["mom12"] > 0.005
+                and f["mom12"] <= 0.04
+                and f["vol24"] <= 0.01
+                and total_expo() + 25 <= eff_cap
+                and step < TOTAL - 24
             )
-            add_ok = False
-            if general_ok and st.add_count == 0:
-                add_ok = gain > 0.016
-            elif general_ok and st.add_count == 1:
-                add_ok = (
-                    gain > 0.04
-                    and feat["mom12"] <= 0.01
+            if ok and st.add_count >= 1:
+                ok = (
+                    f["mom12"] <= 0.01
                     and peak_gain > 0.05
                     and giveback <= -0.008
                     and step - st.entry_step >= 76
                 )
-            if add_ok:
+            if ok:
                 st.add_count += 1
                 st.expo += 25
-                pending[asset] = ("buy", eq * 25 / 100)
+                pending.append((asset, "buy", eq * 25 / 100))
                 return {"action": "buy", "pct": 25}
         return {"action": "hold"}
 
-    entry_size = None
-    if (
-        step < TOTAL_STEPS - 16
-        and step >= st.cool_until
-        and step >= dd_cool_until
-        and feat is not None
-    ):
-        is_second = asset != strongest and n_long >= 1 and breadth >= 3
-        strongest_ok = asset == strongest or is_second
+    # flat
+    fa = force_asset_choice(ready)
+    if fills == 0 and step >= 200 and step < TOTAL - 13 and asset == fa:
+        st.is_long = True
+        st.is_second_flag = False
+        st.expo = 20
+        st.entry_step = step
+        st.ref_close = close
+        st.peak_close = close
+        st.add_count = 0
+        forced_asset = asset
+        forced_exit_step = step + 1
+        pending.append((asset, "buy", eq * 0.20))
+        return {"action": "buy", "pct": 20}
+
+    if step < TOTAL - 16 and step >= st.cool_until and step >= dd_cool_until and f is not None:
+        is_second = (asset != strongest and n_long() >= 1 and breadth >= 3)
+        strongest_ok = (asset == strongest or is_second)
+        if is_second:
+            if len(ready) < 3 or avgtrend_ready is None or avgtrend_ready <= 0.03:
+                strongest_ok = False
         trend_min = 0.02 if is_second else 0.0
         m12_min = 0.01 if is_second else 0.0
         signal = (
             strongest_ok
-            and feat["trend"] > trend_min
-            and feat["mom48"] > 0.004
-            and feat["mom12"] > m12_min
-            and total_expo < eff_cap
-            and n_long < 2
+            and f["trend"] > trend_min
+            and f["mom48"] > 0.004
+            and f["mom12"] > m12_min
+            and total_expo() < eff_cap
+            and n_long() < 2
         )
-        blocked = feat["vol24"] > 0.005 or feat["mom12"] > 0.02
-        if is_second and (len(ready) < 3 or avgtrend <= 0.03):
-            blocked = True
-        if signal and not blocked:
-            size = 35 if feat["trend"] > 0.02 else 30
-            if feat["flips"] >= 4 or loss_streak >= 2:
-                size = 20
-            size = min(size, eff_cap - total_expo)
+        if f["vol24"] > 0.005 or f["mom12"] > 0.02:
+            signal = False
+        if not is_second:
+            if len(ready) < 3 or avgtrend_ready is None or avgtrend_ready <= -0.005:
+                signal = False
+        if signal:
+            size = 35 if f["trend"] > 0.02 else 30
+            if f["flips"] >= 4 or loss_streak >= 2:
+                size = 22 if f["flips"] >= 4 else 20
+            if loss_streak >= 2:
+                size = min(size, 20)
+            size = min(size, eff_cap - total_expo())
             if size >= 20:
-                entry_size = size
-    if entry_size is not None:
-        st.is_long = True
-        st.ref_price = close_price
-        st.peak_price = close_price
-        st.entry_step = step
-        st.expo = entry_size
-        st.add_count = 0
-        pending[asset] = ("buy", eq * entry_size / 100)
-        return {"action": "buy", "pct": entry_size}
-
-    if (
-        fills == 0
-        and step >= 200
-        and step < TOTAL_STEPS - 13
-        and asset == force_asset
-    ):
-        st.is_long = True
-        st.expo = 20
-        st.entry_step = step
-        st.ref_price = close_price
-        st.peak_price = close_price
-        forced_asset = asset
-        forced_exit_step = step + 1
-        pending[asset] = ("buy", eq * 0.20)
-        return {"action": "buy", "pct": 20}
-
+                st.is_long = True
+                st.is_second_flag = is_second
+                st.ref_close = close
+                st.peak_close = close
+                st.entry_step = step
+                st.expo = size
+                st.add_count = 0
+                pending.append((asset, "buy", eq * size / 100))
+                return {"action": "buy", "pct": size}
     return {"action": "hold"}
-
 
 def main():
     out = sys.stdout
     for line in sys.stdin:
-        text = line.strip()
-        if not text:
+        line = line.strip()
+        if not line:
             continue
-        row = json.loads(text)
+        row = json.loads(line)
         asset = row["asset"]
-        decision = decide(asset, float(row["open"]), float(row["close"]))
-        out.write(json.dumps(decision, separators=(",", ":")) + "\n")
+        open_price = int(row["open"]) / 10 ** 12
+        close = int(row["close"]) / 10 ** 12
+        st = states[asset]
+        st.step += 1
+        apply_fill(asset, open_price)
+        st.last_close = close
+        st.closes.append(close)
+        decision = decide(asset, close)
+        out.write(json.dumps(decision) + "\n")
         out.flush()
-
 
 if __name__ == "__main__":
     main()
