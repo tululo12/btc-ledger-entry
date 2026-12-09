@@ -4,6 +4,8 @@
 ![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/tululo12/btc-ledger-entry/rank.svg)
 ![reward](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/tululo12/btc-ledger-entry/reward.svg)
 
+Entry for the make.fun bounty [BTC Ledger: Trade 14 Assets, Keep the Most BTC](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4).
+
 Bot trading deterministik untuk kampanye make.fun BTC Ledger: menjaga saldo BTC
 sambil berdagang 14 aset (praktik menilai ETH, SOL, dan RAY) selama 288 langkah
 per aset. Bot membaca baris JSON per aset dari stdin dan menulis tepat satu
