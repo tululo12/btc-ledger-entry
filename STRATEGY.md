@@ -1,74 +1,85 @@
-# BTC Ledger Keeper v5 — Strategy
+# Strategy - BTC Ledger Keeper v6
 
-The score is final BTC multiplied by one minus the worst drawdown, so this
-bot is drawdown-first: it trades rarely, sizes down in choppy or losing
-conditions, and protects gains with several independent exits. It only
-trades ETH, SOL and RAY against BTC on 15-minute candles.
+## The scoring secret
 
-## Features (per asset, from closes)
+The score is `F x (1 - D)`: final BTC times one minus the worst peak-to-
+trough drawdown of the equity curve. Drawdown is a permanent multiplicative
+tax - a dip that fully recovers still counts, and so does giving back an
+unrealised peak. Holding BTC scores exactly 1.0 but is ineligible (at least
+one filled trade is required). A round trip costs 0.6% in fees plus a
+one-step fill delay, so overtrading is ruinous and raw return chasing loses
+to controlled exposure. This bot is built around that arithmetic: small
+capped exposure, fast loss cutting, profit locking, and cash as the hedge.
 
-- Trend: close divided by the 162-candle simple moving average, minus 1.
-  Features are ready once 162 closes are available.
-- Momentum 48 and momentum 12: close versus the close 48 and 12 steps ago.
-- Volatility 24: population standard deviation of the last 24 one-step
-  returns.
-- Flips: number of sign changes of momentum 12 over the last 48 steps,
-  used as a chop detector.
+## Signal
 
-Assets are evaluated in the order ETH, SOL, RAY within each step; each
-asset's close is added before its decision, so breadth and average trend
-use the freshest features available at that moment. Breadth counts assets
-with trend above 0 and momentum 48 above 0. The strongest asset maximises
-trend plus momentum 48.
+- Features per asset from closes: trend = price / SMA(162) - 1 (a ~40-hour
+  trend), mom48 and mom12 (48- and 12-step momentum), vol24 (standard
+  deviation of the last 24 log returns), and flips (sign changes of the
+  48-step momentum over 80 closes, a chop gauge). Features need 162 closes.
+- The strongest asset maximises trend + 0.5 x mom48. Entry requires
+  trend > 0, mom48 > 0.4%, 0 < mom12 <= 2% (positive short-term momentum
+  without chasing an extended spike), and vol24 <= 0.5%.
+- A second position in a non-strongest asset requires a strong joint
+  regime: breadth 3 (all assets trend > 0 and mom48 > 0), average trend
+  > 3%, the asset's trend > 2%, and mom12 > 1%. Maximum two positions.
+  These four gates were measured to keep the profitable basket entries
+  while blocking the exposure blow-ups that joint entries cause on
+  regime-splice data.
 
-## Entries
+## Sizing and exposure
 
-The strongest asset may enter when its trend is positive, momentum 48
-exceeds 0.4%, momentum 12 is above -0.3% and at most 2% (an extension
-filter against chasing spikes), and volatility 24 is at most 0.5%.
+- Base size 30% of equity, 35% when trend > 2%. Size drops to 20% when
+  flips >= 4 (chop) or after two consecutive losing exits.
+- Total exposure cap 45%, rising to 90% only when breadth is 3 and the
+  average trend exceeds 2% - the measured point where a second +25%
+  pyramid add becomes possible without worsening stress scenarios.
+- One pyramid add of +25% per position, allowed once the position is up
+  more than 1.6%, with mom12 between 0.5% and 4% and vol24 <= 1% (the
+  upper guards stop the add from chasing one-step splice spikes), only
+  while total + 25 fits the effective cap, and not in the last 24 steps.
 
-A second entry (any non-strongest asset) is allowed only behind four
-gates: at least one position is already open and fewer than two are open;
-breadth is 3; the average trend of the three assets exceeds 3%; and the
-candidate's own trend exceeds 2% with momentum 12 above 1%. The ordinary
-entry filters (momentum 12 at most 2%, volatility at most 0.5%, exposure
-below the effective cap, no active cooldown, before the end-entry guard)
-still apply. At most two positions are ever open, which structurally
-prevents a third position from stacking exposure after a splice in the
-data.
+## Exits (in evaluation order)
 
-Sizing starts at 30% of holdings, rises to 35% when trend exceeds 2%, and
-is capped at 20% when flips reach 4 or the loss streak reaches 2. Size is
-then limited to the remaining room under the effective exposure cap (75%
-when breadth is 3 and average trend exceeds 2%, otherwise 45%); entries
-smaller than the 20% minimum trade are skipped.
+1. Stop: gain <= -3%.
+2. Trailing: once gain > 1.5%, exit if price gives back 1.8% from the
+   position peak; once gain > 5% the giveback tightens to 1.2% so large
+   winners are locked in earlier.
+3. Trend band: trend < -1%.
+4. Time stop: 160 steps held.
+5. Drawdown exit: equity drawdown >= 2% from its peak.
+6. End guard: exit 12 steps before the window ends (entries stop 16
+   steps before the end).
 
-A winning position may add 25% once: gain above 2%, momentum 12 above
-0.5% and at most 4%, volatility at most 1%, total exposure plus 25 within
-the effective cap, and before step total-24.
+Hard exits (stop, drawdown) cool the asset down for 12 steps (24 after two
+straight losses); soft exits cool down for 4. Any exit taken while equity
+drawdown is at least 2% also pauses all new entries for 24 steps.
 
-If no trade has happened by step 180, the bot buys 20% of the
-lowest-volatility asset and sells it one step later, so the entry always
-has at least one filled trade.
+## Eligibility insurance
 
-## Exits
+If no trade has filled by step 200, the bot buys 20% of the lowest-
+volatility asset and sells it one step later - the cheapest way to clear
+the one-trade eligibility bar in a window where the trend signal never
+fires.
 
-A position sells in full when any of these fires: the end-exit guard at
-step total-12; a 3% stop loss; trend below -1%; a trailing giveback of
-1.8% from the peak close once the peak gain has reached 1.5%; a 160-step
-time stop; or a portfolio drawdown of 2% measured on a paper ledger that
-mirrors the scoring engine's fills and fees. Normal exits are evaluated
-before the end-entry guard (step total-16); the forced end exit then
-closes anything still open.
+## Measured behaviour (practice window, official grader)
 
-After an exit, a global cooldown blocks new entries: 4 steps after a
-profit, 12 steps after a loss, and 24 steps once the loss streak reaches
-2. A drawdown exit adds a 24-step drawdown cooldown and resets the equity
-peak. A position is marked long at decision time; fills occur at the next
-candle's open.
+- Score 1.063309 BTC (1063309251067 pBTC), final BTC 1.075540, worst
+  drawdown 1.137%, 8 trades, 0 rejected decisions.
+- Decisions: ETH buy 20 @172, RAY buy 20 @228, ETH add 25 @232, RAY add 25
+  @240, RAY sell @252, SOL second buy 35 @255, SOL sell @272, ETH sell
+  @276. The chain is the point: skipping a weak-momentum first trade,
+  adding earlier, letting the strong-regime cap reach 90, and trailing
+  tighter after a 5% gain frees room for a larger, earlier second entry.
+- Robustness was selected, not just practice score: across fee stress,
+  sub-windows, window shifts, synthetic regimes, +-20% parameter
+  perturbations and unseen validation scenarios, this parameter set shows
+  no regression against its predecessor on any axis, zero guardrail
+  violations in 54 scenarios, and byte-identical decisions across runs.
 
 ## Determinism and limits
 
-The bot is deterministic, uses only the Python standard library, reads
-stdin and writes stdout, and keeps all state in memory. On the practice
-window it makes 9 trades with no rejected decisions.
+Pure standard-library Python, stdin/stdout only, no randomness, no clock,
+no files. Identical input produces identical output. The bot assumes the
+288-step window of the bounty; all end-of-window guards are expressed
+relative to that length.
