@@ -1,47 +1,90 @@
-# Strategi V8-F1 — BTC Ledger Keeper v8
+# BTC Ledger Keeper v9 — Strategy (V9-F1)
 
-## Protokol
+Bot trader deterministik untuk ledger BTC melawan 14 aset; entry ini
+memperdagangkan ETH, SOL, dan RAY dalam jendela 288 langkah per aset.
+Modal awal 1 BTC (ekuivalen), biaya fill 0,3% per sisi, keputusan
+buy/sell/hold per baris dengan fill di open baris berikutnya.
 
-- Input: baris JSON per aset dari stdin, field `asset`, `open`, `close` (string integer pBTC per unit; harga = int/10^12). Aset berurutan ETH, SOL, RAY; 288 langkah per aset.
-- Output: tepat satu baris JSON per baris input, lalu flush: `{"action":"hold"}`, `{"action":"buy","pct":N}`, atau `{"action":"sell","pct":100}`.
-- Urutan per baris: terapkan fill pending aset itu di open baris ini, set last_close dan append close, lalu putuskan. Fill buy memakai fee 0,3% (spend×0,997/harga); fill sell mengembalikan qty×harga×0,997.
+## Hasil terukur (practice, grade-local resmi)
 
-## Fitur (siap bila ≥162 close)
+| Metrik | v9 (V9-F1) | v8 (V8-F1) |
+|---|---|---|
+| Practice akhir | **1,085357 BTC** | 1,081841 BTC |
+| Selisih | **+0,0035 BTC** | — |
+| Skor gabungan F | 1,099356 | — |
+| Drawdown practice D | 1,273% | — |
+| Trades / rejected | 9 / 0 | 9 / 0 |
+| Ekstra worst (shuffle) | **0,9726** | 0,9557 |
+| Perturbasi worst | **0,9849** | 0,9744 |
+| Fee-stress worst | **0,9766** | 0,9749 |
+| Worst drawdown (worstD) | **1,43%** | 2,81% |
+| Guardrail | 0/54 | 0/54 |
 
-- trend = harga / rata-rata 162 close terakhir − 1
-- mom48 = harga / close 48 langkah lalu − 1; mom12 = harga / close 12 langkah lalu − 1
-- vol24 = simpangan baku populasi log-return 24 langkah terakhir (0 bila <8 return)
-- flips = transisi tanda (close vs close 12 langkah lalu) pada jendela 48..13 langkah lalu
-- slow2_trend = harga / rata-rata 192 close − 1 (bila ≥192 close)
-- breadth = jumlah aset siap dengan trend>0 dan mom48>0; strongest = argmax(trend + 0,5×mom48); eff_cap = 99 bila breadth=3 dan avgtrend>0,02, selain itu 45
+v9 menutup ekstra worst baru x_shuf24_27 yang muncul di bench v8
+(0,9557, −0,0058 per-skenario dari sizing flips22 yang masuk splice):
+semua sumbu ketahanan naik atau identik, nol regresi, determinisme
+byte-identik pada grade berulang.
+
+## Sinyal dan fitur
+
+Fitur siap setelah 162 close per aset:
+
+- `trend` = harga / rata-rata 162 − 1 (tren lambat)
+- `mom48`, `mom12` = momentum 48 dan 12 langkah
+- `vol24` = simpangan baku populasi 24 return log terakhir
+- `jump12` = return absolut terbesar dari 12 return terakhir
+- `flips` = transisi tanda harga-vs-12-langkah-lalu dalam 36 langkah
+- `slow2_trend` = harga / rata-rata 192 − 1 (tren sangat lambat)
+
+Breadth = aset fitur-siap dengan trend dan mom48 positif. Cap eksposur
+efektif 100% bila breadth = 3 dan rata-rata trend > 2%, selain itu 45%.
 
 ## Entry
 
-- Normal (langkah < 272, di luar cooldown, fitur siap): aset terkuat, atau posisi kedua bila sudah ada 1 posisi, breadth=3, avgtrend>0,03, trend>0,02, mom12>0,01. Syarat: mom48>0,004, total expo < cap, posisi < 2. Blokir: vol24>0,005 atau mom12>0,02; posisi pertama juga diblokir bila aset siap <3 atau avgtrend ≤ −0,005.
-- Ukuran: 35% bila trend>0,02 selain itu 30%; flips≥4 → 22%; loss streak≥2 → maks 20%; dipangkas ke sisa cap; minimum 20%.
-- Force: bila fills=0 pada langkah ≥200 (<275), masuk 20% pada aset siap bervol24 terendah (default SOL), keluar paksa langkah berikutnya.
+- Aset terkuat (trend + 0,5·mom48 tertinggi) boleh masuk bila trend > 0,
+  mom48 > 0,4%, mom12 > 0; posisi kedua butuh breadth 3, rata-rata
+  trend > 3%, trend aset > 2%, mom12 > 0,5%.
+- Blokir: vol24 > 0,5%, mom12 > 2%, slow2 ≤ −0,2%, tren terlalu panas
+  (trend > 4% dan mom48 > 5%), pasar lemah (rata-rata trend ≤ −0,5%).
+- Ukuran: 35% bila trend > 2%, selain itu 30%; 22% bila flips ≥ 4,
+  20% saat loss streak ≥ 2; dipotong cap efektif, minimum 20%.
+- Maksimal 2 posisi bersamaan; entry berhenti di langkah 272.
+- Bila belum ada fill sampai langkah 200, forced entry 20% di aset
+  paling tenang (vol24 terkecil), keluar di langkah berikutnya.
 
-## Add (posisi berjalan)
+## Add (pyramiding)
 
-- Ambang gain: >1,6% (add pertama), >4% (add kedua). Syarat: mom12 dalam (0,005; 0,04], vol24 ≤ 0,01, expo+25 ≤ cap, langkah < 264.
-- Add kedua menambah empat gerbang pemenang terbukti: mom12 ≤ 0,01, peak gain > 5%, giveback ≤ −0,8%, umur posisi ≥ 76 langkah. Ukuran +25%.
+Add 27%, maksimal 2 kali, hanya dalam tren yang terbukti:
+
+- Add pertama: gain > 1,6%; add kedua: gain > 4%.
+- Syarat umum: 0,5% < mom12 ≤ 4,5%, vol24 ≤ 1%, cap cukup,
+  sebelum langkah 264.
+- Gerbang jump: jump12 > 1,4% di 12 langkah pertama dengan gain < 2%
+  memblokir add (menghindari lonjakan splice).
+- Gerbang hi: mom12 > 4% tanpa pullback (giveback > −0,4%) memblokir.
+- Add kedua menambah empat gerbang "pemenang terbukti yang sudah
+  melewati pullback": mom12 ≤ 1%, peak gain > 5%, giveback ≤ −0,8%,
+  hold ≥ 76 langkah.
 
 ## Exit (berurutan, yang pertama cocok menang)
 
-1. gain ≤ −3% → hard
-2. gain > 1,5% dan giveback ≤ −trail → soft; trail = 2,5% (posisi kedua), 1,2% (gain>5%), selain itu 1,8%
-3. harga < slow_avg × 0,99 → soft
-4. slow2_trend < −0,5% → hard
-5. umur ≥ 60 langkah dan gain < 1% → soft (time-stop)
-6. drawdown portofolio ≥ 2% → hard (+ cooldown drawdown 24 langkah)
-7. langkah ≥ 276 → soft
+1. Hard stop: gain ≤ −3%.
+2. Trailing: gain > 1,5% dan giveback ≤ −trail (1,8%; 1,2% bila
+   gain > 5%; 2,5% untuk posisi kedua).
+3. Harga menembus rata-rata 162 × 0,99.
+4. slow2 < −0,45% dengan konfirmasi (streak ≥ 2, mom12 < −1,2%,
+   atau slow2 sebelumnya < −0,45%).
+5. slow2 < −0,3%, mom12 < −0,9%, gain negatif, slow2 sebelumnya
+   negatif → cooldown panjang 36 langkah.
+6. Time stop: hold ≥ 60 langkah dan gain < 1%.
+7. Drawdown portofolio ≥ 2% (memicu cooldown drawdown 24 langkah).
+8. Penutupan akhir jendela di langkah 276.
 
-Cooldown sesudah exit: hard 12 langkah (24 bila loss streak ≥2), soft 4 langkah.
+Cooldown: 24 langkah (hard + loss streak ≥ 2), 12 (hard), 4 (soft).
 
-## Hasil terukur
+## Keputusan practice
 
-- Practice: **1,081841 BTC** (1081840917337 pBTC), 9 trades, 0 ditolak; +0,0099 atas v7 (1,071952 BTC); jarak di atas batas practice #3 ≈1,0608 melebar 0,0112 → 0,0210
-- F 1,095242; D 1,224%
-- Empat sumbu worst naik, nol turun: fee worst 0,9641→0,9749; sintetis worst 0,9709→0,9814; perturbasi worst 0,9709→0,9744; ekstra worst 0,9521→0,9557
-- Guardrail 0/54; determinisme identik pada grade berulang
-- Keputusan practice: ETH buy22 @172, RAY buy22 @228, ETH add25 @232, RAY add25 @240, RAY sell @252, ETH add25 @254, SOL buy27 @255, ETH sell @276, SOL sell @276
+ETH buy22 @172, RAY buy22 @228, ETH add27 @232, RAY add27 @236,
+RAY sell @252, ETH add27 kedua @254, SOL buy24 @255 (posisi kedua,
+dipotong cap 100 − 76), ETH sell @276, SOL sell @276. Skor akhir
+1.085.356.548.219 pBTC (1,085357 BTC), 9 trades, 0 rejected.
