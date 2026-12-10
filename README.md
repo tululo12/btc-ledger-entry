@@ -1,4 +1,4 @@
-# BTC Ledger Keeper v9
+# BTC Ledger Keeper v10
 
 ![make.fun](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4.svg)
 ![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/tululo12/btc-ledger-entry/rank.svg)
@@ -7,21 +7,22 @@
 Bounty: https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4
 
 Bot trader deterministik (Python stdlib saja) untuk kampanye
-"trade 14 assets, keep the most BTC". Entry v9 (V9-F1) memperdagangkan
-ETH, SOL, dan RAY dengan sinyal tren lambat 162 langkah, momentum
-48/12, breadth 3 aset, pyramiding 27% bergerbang, dan exit berlapis
-(hard stop, trailing adaptif, slow2 192, time stop, drawdown guard).
+"trade 14 assets, keep the most BTC". Entry v10 (V10-F1)
+memperdagangkan ETH, SOL, dan RAY dengan sinyal tren lambat 162
+langkah, momentum 48/12, gerbang breadth, pyramiding 27% bergerbang,
+dan exit berlapis (hard stop, trailing adaptif, slow2 192 dua tingkat,
+failed-breakout, stale-entry, time stop, drawdown guard).
 
 ## Hasil terukur (practice, grade-local resmi)
 
-- Practice akhir: **1,085357 BTC** (1.085.356.548.219 pBTC), +0,0035
-  atas v8 (1,081841 BTC)
-- Skor gabungan F: 1,099356; drawdown practice D: 1,273%
+- Practice akhir: **1,087336 BTC** (1.087.336.419.678 pBTC), +0,0020
+  atas v9 (1,085357 BTC)
+- Skor gabungan F: 1,100783; drawdown practice D: 1,222%
 - 9 trades, 0 rejected; determinisme identik pada grade berulang
-- Ekstra worst (shuffle): 0,9557 → **0,9726**
-- Perturbasi worst: 0,9744 → **0,9849**
-- Fee-stress worst: 0,9749 → **0,9766**
-- Worst drawdown: 2,81% → **1,43%**
+- Ekstra worst (shuffle): 0,9726 → **0,9861**
+- Sintetis worst: 0,9814 → **0,9888**
+- Fee-stress worst: 0,9766 → **0,9815**
+- Worst drawdown: 1,43% → **1,41%**
 - Guardrail: 0/54
 
 ## Cara jalan
